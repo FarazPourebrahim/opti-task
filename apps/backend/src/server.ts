@@ -8,6 +8,7 @@ import { createSubscriptionContext } from '@/shared/graphql/context';
 import { env } from '@/shared/config';
 import { logger } from '@/shared/logger';
 import { disconnectPrisma } from '@/shared/db';
+import { startScheduler, stopScheduler } from '@/shared/scheduler';
 
 async function bootstrap(): Promise<void> {
   const app = await createApp();
@@ -31,15 +32,18 @@ async function bootstrap(): Promise<void> {
       { port: env.PORT, env: env.NODE_ENV },
       `OptiTask server ready at http://localhost:${env.PORT}/graphql (ws: subscriptions)`,
     );
+    startScheduler();
   });
 
   const shutdown = (signal: string): void => {
     logger.info({ signal }, 'Shutting down');
-    void Promise.resolve(wsCleanup.dispose()).finally(() => {
-      httpServer.close(() => {
-        void disconnectPrisma().finally(() => process.exit(0));
+    void Promise.resolve(wsCleanup.dispose())
+      .finally(() => stopScheduler())
+      .finally(() => {
+        httpServer.close(() => {
+          void disconnectPrisma().finally(() => process.exit(0));
+        });
       });
-    });
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
