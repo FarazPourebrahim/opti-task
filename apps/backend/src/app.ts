@@ -52,6 +52,7 @@ export async function createApp(): Promise<Express> {
     introspection: !isProduction,
     formatError,
     validationRules: [depthLimit(MAX_QUERY_DEPTH)],
+    stopOnTerminationSignals: false,
   });
 
   await apollo.start();

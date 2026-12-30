@@ -5,6 +5,10 @@ import { logger } from '@/shared/logger';
 
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 export const DEFAULT_LOCK_TRANSACTION_TIMEOUT_MS = 120_000;
+/** Maximum delay supported by Node timers (2^31 - 1 ms, ~24.8 days). */
+const MAX_INTERVAL_MS = 2_147_483_647;
+/** How long before the lock transaction timeout to abort the job signal. */
+const MAX_LOCK_ABORT_BUFFER_MS = 5_000;
 
 export type JobContext = {
   logger: Logger;
@@ -18,8 +22,7 @@ export type ScheduledJob = {
 };
 
 /**
- * Minimal slice of Prisma needed to take and release a session-level advisory
- * lock on a single pinned connection.
+ * Minimal slice of Prisma needed to acquire a transaction-scoped advisory lock.
  */
 type AdvisoryLockTransaction = {
   $queryRaw: <T = unknown>(
@@ -61,6 +64,14 @@ function lockKeyFor(jobName: string): string {
   return `optitask:job:${jobName}`;
 }
 
+function lockAbortDelayMs(transactionTimeoutMs: number): number {
+  const buffer = Math.min(
+    MAX_LOCK_ABORT_BUFFER_MS,
+    Math.floor(transactionTimeoutMs * 0.1),
+  );
+  return Math.max(0, transactionTimeoutMs - buffer);
+}
+
 /**
  * Creates an isolated in-process scheduler instance.
  *
@@ -75,9 +86,7 @@ export function createScheduler(options: SchedulerOptions = {}): Scheduler {
     shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
     lockTransactionTimeoutMs = DEFAULT_LOCK_TRANSACTION_TIMEOUT_MS,
   } = options;
-  const db: SchedulerDatabase = options.db ?? {
-    $transaction: (fn, txOptions) => prisma.$transaction(fn, txOptions),
-  };
+  const db: SchedulerDatabase = options.db ?? prisma;
 
   const jobs = new Map<string, RegisteredJobState>();
   let isStarted = false;
@@ -106,30 +115,45 @@ export function createScheduler(options: SchedulerOptions = {}): Scheduler {
     await db.$transaction(
       async (tx) => {
         const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`
-          SELECT pg_try_advisory_lock(hashtext(${lockKey})) AS locked
+          SELECT pg_try_advisory_xact_lock(hashtext(${lockKey})) AS locked
         `;
         if (rows[0]?.locked !== true) {
           // Another instance holds the lock for this job; skip silently.
           return;
         }
 
-        try {
-          if (signal.aborted) return;
+        if (signal.aborted) return;
 
-          state.logger.debug({ job: state.job.name }, 'Starting scheduled job');
-          await state.job.run({ logger: state.logger, signal });
-          state.logger.debug({ job: state.job.name }, 'Finished scheduled job');
+        // Abort the job before the transaction timeout expires, since Postgres
+        // releases the xact lock automatically once the transaction ends.
+        const runController = new AbortController();
+        const onShutdownAbort = () => {
+          runController.abort(signal.reason);
+        };
+        signal.addEventListener('abort', onShutdownAbort, { once: true });
+
+        const abortDelayMs = lockAbortDelayMs(lockTransactionTimeoutMs);
+        const lockTimeoutHandle = setTimeout(() => {
+          state.logger.warn(
+            { timeoutMs: lockTransactionTimeoutMs },
+            'Aborting scheduled job before advisory lock transaction timeout',
+          );
+          runController.abort(
+            new Error('Advisory lock transaction timeout approaching'),
+          );
+        }, abortDelayMs);
+        lockTimeoutHandle.unref?.();
+
+        try {
+          state.logger.debug('Starting scheduled job');
+          await state.job.run({
+            logger: state.logger,
+            signal: runController.signal,
+          });
+          state.logger.debug('Finished scheduled job');
         } finally {
-          try {
-            await tx.$queryRaw`
-              SELECT pg_advisory_unlock(hashtext(${lockKey}))
-            `;
-          } catch (unlockError: unknown) {
-            state.logger.warn(
-              { err: unlockError, job: state.job.name },
-              'Failed to release scheduled job advisory lock',
-            );
-          }
+          clearTimeout(lockTimeoutHandle);
+          signal.removeEventListener('abort', onShutdownAbort);
         }
       },
       { maxWait: 5_000, timeout: lockTransactionTimeoutMs },
@@ -143,7 +167,6 @@ export function createScheduler(options: SchedulerOptions = {}): Scheduler {
 
     if (state.isRunning) {
       state.logger.debug(
-        { job: state.job.name },
         'Skipping scheduled job tick; previous run is still in progress',
       );
       scheduleNext(state);
@@ -157,10 +180,7 @@ export function createScheduler(options: SchedulerOptions = {}): Scheduler {
       try {
         await runWithAdvisoryLock(state, signal);
       } catch (err: unknown) {
-        state.logger.error(
-          { err, job: state.job.name },
-          'Scheduled job failed',
-        );
+        state.logger.error({ err }, 'Scheduled job failed');
       } finally {
         state.isRunning = false;
         state.inFlight = null;
@@ -176,9 +196,13 @@ export function createScheduler(options: SchedulerOptions = {}): Scheduler {
     if (!job.name.trim()) {
       throw new Error('Scheduled job name must be a non-empty string');
     }
-    if (!Number.isFinite(job.intervalMs) || job.intervalMs <= 0) {
+    if (
+      !Number.isFinite(job.intervalMs) ||
+      job.intervalMs <= 0 ||
+      job.intervalMs > MAX_INTERVAL_MS
+    ) {
       throw new Error(
-        `Scheduled job "${job.name}" intervalMs must be a positive finite number`,
+        `Scheduled job "${job.name}" intervalMs must be a positive finite number <= ${MAX_INTERVAL_MS}`,
       );
     }
     if (jobs.has(job.name)) {
@@ -244,7 +268,6 @@ export function createScheduler(options: SchedulerOptions = {}): Scheduler {
           );
           resolve();
         }, shutdownTimeoutMs);
-        timeoutHandle.unref?.();
       });
 
       await Promise.race([Promise.allSettled(pending), timedOut]);

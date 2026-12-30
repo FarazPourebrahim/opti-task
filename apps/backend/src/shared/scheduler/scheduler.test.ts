@@ -29,14 +29,18 @@ function createMockLogger(): MockLogger {
 
 function createFakeDb(options?: {
   locked?: boolean | (() => boolean);
-  unlockError?: Error;
   transactionError?: Error;
+  simulateTimeoutError?: Error;
 }) {
   const queries: Array<{ sql: string; values: unknown[] }> = [];
+  const transactionOptions: Array<{ maxWait?: number; timeout?: number }> = [];
   const lockedSetting = options?.locked ?? true;
 
   const db: SchedulerDatabase = {
-    async $transaction(fn) {
+    async $transaction(fn, txOptions) {
+      if (txOptions) {
+        transactionOptions.push(txOptions);
+      }
       if (options?.transactionError) {
         throw options.transactionError;
       }
@@ -49,7 +53,7 @@ function createFakeDb(options?: {
           const sql = query.join('?').replace(/\s+/g, ' ').trim();
           queries.push({ sql, values });
 
-          if (sql.includes('pg_try_advisory_lock')) {
+          if (sql.includes('pg_try_advisory_xact_lock')) {
             const locked =
               typeof lockedSetting === 'function'
                 ? lockedSetting()
@@ -57,22 +61,32 @@ function createFakeDb(options?: {
             return [{ locked }] as unknown as T;
           }
 
-          if (sql.includes('pg_advisory_unlock')) {
-            if (options?.unlockError) {
-              throw options.unlockError;
-            }
-            return [{ pg_advisory_unlock: true }] as unknown as T;
-          }
-
           throw new Error(`Unexpected query: ${sql}`);
         },
       };
+
+      const timeoutMs = txOptions?.timeout;
+      if (options?.simulateTimeoutError && timeoutMs !== undefined) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          return await Promise.race([
+            fn(tx),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(options.simulateTimeoutError);
+              }, timeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
 
       return fn(tx);
     },
   };
 
-  return { db, queries };
+  return { db, queries, transactionOptions };
 }
 
 function deferred<T = void>() {
@@ -146,6 +160,22 @@ describe('createScheduler (unit)', () => {
       scheduler.registerJob({ name: 'bad', intervalMs: 0, run: vi.fn() }),
     ).toThrow(/positive finite/);
 
+    expect(() =>
+      scheduler.registerJob({
+        name: 'too-long',
+        intervalMs: 2_147_483_648,
+        run: vi.fn(),
+      }),
+    ).toThrow(/2147483647/);
+
+    expect(() =>
+      scheduler.registerJob({
+        name: 'max-valid',
+        intervalMs: 2_147_483_647,
+        run: vi.fn(),
+      }),
+    ).not.toThrow();
+
     scheduler.registerJob({ name: 'dup', intervalMs: 100, run: vi.fn() });
     expect(() =>
       scheduler.registerJob({ name: 'dup', intervalMs: 100, run: vi.fn() }),
@@ -187,12 +217,15 @@ describe('createScheduler (unit)', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(run).toHaveBeenCalledTimes(2);
 
-    // Every tick acquired and released the advisory lock with a namespaced key.
-    expect(queries).toHaveLength(4);
-    expect(queries[0]?.sql).toContain('pg_try_advisory_lock(hashtext(?))');
+    // Every tick acquired the transaction-scoped advisory lock with a namespaced key.
+    expect(queries).toHaveLength(2);
+    expect(queries[0]?.sql).toContain('pg_try_advisory_xact_lock(hashtext(?))');
     expect(queries[0]?.values).toEqual(['optitask:job:reminders']);
-    expect(queries[1]?.sql).toContain('pg_advisory_unlock(hashtext(?))');
+    expect(queries[1]?.sql).toContain('pg_try_advisory_xact_lock(hashtext(?))');
     expect(queries[1]?.values).toEqual(['optitask:job:reminders']);
+    // Child logger already carries `job`; individual calls must not duplicate it.
+    expect(mockLog.debug).toHaveBeenCalledWith('Starting scheduled job');
+    expect(mockLog.debug).toHaveBeenCalledWith('Finished scheduled job');
 
     await scheduler.stopScheduler();
     // Second stop is a no-op.
@@ -255,7 +288,7 @@ describe('createScheduler (unit)', () => {
     await scheduler.stopScheduler();
   });
 
-  it('logs a throwing job once at error, releases the lock, and keeps scheduling', async () => {
+  it('logs a throwing job once at error and keeps scheduling', async () => {
     vi.useFakeTimers();
     const { db, queries } = createFakeDb();
     const mockLog = createMockLogger();
@@ -282,10 +315,11 @@ describe('createScheduler (unit)', () => {
     expect(calls).toBe(1);
     expect(mockLog.error).toHaveBeenCalledTimes(1);
     expect(mockLog.error).toHaveBeenCalledWith(
-      { err: boom, job: 'flaky' },
+      { err: boom },
       'Scheduled job failed',
     );
-    expect(queries[1]?.sql).toContain('pg_advisory_unlock');
+    expect(queries).toHaveLength(1);
+    expect(queries[0]?.sql).toContain('pg_try_advisory_xact_lock');
 
     // Keeps running on the next interval.
     await vi.advanceTimersByTimeAsync(500);
@@ -312,9 +346,8 @@ describe('createScheduler (unit)', () => {
     expect(run).not.toHaveBeenCalled();
     expect(mockLog.error).not.toHaveBeenCalled();
     expect(mockLog.debug).not.toHaveBeenCalled();
-    // Should not attempt unlock when lock wasn't acquired.
     expect(queries).toHaveLength(1);
-    expect(queries[0]?.sql).toContain('pg_try_advisory_lock');
+    expect(queries[0]?.sql).toContain('pg_try_advisory_xact_lock');
 
     await scheduler.stopScheduler();
   });
@@ -337,36 +370,76 @@ describe('createScheduler (unit)', () => {
 
     expect(run).not.toHaveBeenCalled();
     expect(mockLog.error).toHaveBeenCalledWith(
-      { err: dbError, job: 'db-down' },
+      { err: dbError },
       'Scheduled job failed',
     );
 
     await scheduler.stopScheduler();
   });
 
-  it('warns if releasing the advisory lock fails without masking job completion', async () => {
+  it('aborts a job before the transaction timeout and keeps scheduling after timeout', async () => {
     vi.useFakeTimers();
-    const unlockError = new Error('unlock failed');
-    const { db } = createFakeDb({ unlockError });
+    const timeoutError = new Error('Transaction already closed');
+    const { db, queries, transactionOptions } = createFakeDb({
+      simulateTimeoutError: timeoutError,
+    });
     const mockLog = createMockLogger();
     const scheduler = createScheduler({
       enabled: true,
       db,
       log: mockLog.logger,
+      lockTransactionTimeoutMs: 120_000,
     });
-    const run = vi.fn();
 
-    scheduler.registerJob({ name: 'unlock-err', intervalMs: 300, run });
+    const stuckRun = deferred();
+    let seenSignal: AbortSignal | undefined;
+    let calls = 0;
+    scheduler.registerJob({
+      name: 'slow-timeout',
+      intervalMs: 1_000,
+      run: async ({ signal }) => {
+        calls += 1;
+        seenSignal = signal;
+        if (calls === 1) {
+          await stuckRun.promise;
+        }
+      },
+    });
+
     scheduler.startScheduler();
-    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls).toBe(1);
+    expect(transactionOptions[0]?.timeout).toBe(120_000);
+    expect(seenSignal?.aborted).toBe(false);
 
-    expect(run).toHaveBeenCalledTimes(1);
+    // Signal stays open until 5s before the 120s transaction timeout.
+    await vi.advanceTimersByTimeAsync(114_999);
+    expect(seenSignal?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(seenSignal?.aborted).toBe(true);
     expect(mockLog.warn).toHaveBeenCalledWith(
-      { err: unlockError, job: 'unlock-err' },
-      'Failed to release scheduled job advisory lock',
+      { timeoutMs: 120_000 },
+      'Aborting scheduled job before advisory lock transaction timeout',
     );
-    expect(mockLog.error).not.toHaveBeenCalled();
 
+    // Job ignores abort and outlasts the transaction timeout.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(mockLog.error).toHaveBeenCalledTimes(1);
+    expect(mockLog.error).toHaveBeenCalledWith(
+      { err: timeoutError },
+      'Scheduled job failed',
+    );
+    // No session-level unlock query is ever issued.
+    expect(queries.every((q) => q.sql.includes('pg_try_advisory_xact_lock'))).toBe(
+      true,
+    );
+
+    // Next tick still runs cleanly after the failed transaction.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls).toBe(2);
+
+    stuckRun.resolve();
     await scheduler.stopScheduler();
   });
 

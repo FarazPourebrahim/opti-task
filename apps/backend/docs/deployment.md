@@ -71,11 +71,14 @@ See the table in [`../README.md`](../README.md#2-configure-environment).
 - **`SCHEDULER_ENABLED`** — enables the in-process scheduled job runner
   (`true` by default; always forced `false` when `NODE_ENV=test`). Set to
   `false` on instances that should serve traffic only. Each job takes a
-  PostgreSQL advisory lock (`pg_try_advisory_lock(hashtext('optitask:job:' || name))`)
-  so multiple backend instances never run the same job concurrently. During
-  graceful shutdown, running jobs receive an `AbortSignal` and the server waits
-  up to 10s before disconnecting Prisma. In-process timers do not catch up on
-  runs missed during downtime.
+  transaction-scoped PostgreSQL advisory lock
+  (`pg_try_advisory_xact_lock(hashtext('optitask:job:' || name))`) so multiple
+  backend instances never run the same job concurrently and Postgres releases
+  the lock automatically if the transaction ends or times out. Each job signal
+  is aborted shortly before the transaction timeout. During graceful shutdown,
+  running jobs receive an `AbortSignal` and the server waits up to 10s before
+  disconnecting Prisma. In-process timers do not catch up on runs missed during
+  downtime.
 
 ---
 

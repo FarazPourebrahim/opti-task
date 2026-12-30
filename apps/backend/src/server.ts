@@ -35,15 +35,28 @@ async function bootstrap(): Promise<void> {
     startScheduler();
   });
 
+  let isShuttingDown = false;
   const shutdown = (signal: string): void => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
     logger.info({ signal }, 'Shutting down');
-    void Promise.resolve(wsCleanup.dispose())
-      .finally(() => stopScheduler())
-      .finally(() => {
-        httpServer.close(() => {
-          void disconnectPrisma().finally(() => process.exit(0));
-        });
+    const httpClosed = new Promise<void>((resolve) => {
+      httpServer.close((err) => {
+        if (err) {
+          logger.warn({ err }, 'Error while closing HTTP server');
+        }
+        resolve();
       });
+    });
+
+    void Promise.allSettled([
+      httpClosed,
+      Promise.resolve().then(() => wsCleanup.dispose()),
+      stopScheduler(),
+    ]).finally(() => {
+      void disconnectPrisma().finally(() => process.exit(0));
+    });
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
