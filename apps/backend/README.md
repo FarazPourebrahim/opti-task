@@ -46,6 +46,7 @@ cp .env.example .env
 | `LOG_LEVEL` | no | `info` | pino log level |
 | `AI_REQUEST_TIMEOUT_MS` | no | `8000` | Per-call AI provider timeout |
 | `AI_REQUEST_RETRIES` | no | `1` | AI provider retry attempts |
+| `SCHEDULER_ENABLED` | no | `true` (`false` in test) | Enables the in-process scheduled job runner |
 
 In **production** the app refuses to boot without `DATABASE_URL`,
 `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, and `CORS_ORIGINS` (fail-fast env

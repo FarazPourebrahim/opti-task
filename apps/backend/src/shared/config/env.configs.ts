@@ -56,6 +56,15 @@ const envSchema = z.object({
   // External AI provider resilience (timeout per call + retry attempts).
   AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(8000),
   AI_REQUEST_RETRIES: z.coerce.number().int().min(0).max(5).default(1),
+  // In-process scheduled job runner. Always forced false when NODE_ENV=test.
+  SCHEDULER_ENABLED: z
+    .string()
+    .optional()
+    .transform((value) =>
+      value === undefined ? undefined : value.trim().toLowerCase(),
+    )
+    .pipe(z.enum(['true', 'false']).optional())
+    .transform((value) => (value === undefined ? true : value === 'true')),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -104,7 +113,12 @@ function loadEnv(): Env {
       ? data.CORS_ORIGINS
       : ['http://localhost:5173', 'http://127.0.0.1:5173'];
 
-  return { ...data, CORS_ORIGINS: corsOrigins };
+  return {
+    ...data,
+    CORS_ORIGINS: corsOrigins,
+    SCHEDULER_ENABLED:
+      data.NODE_ENV === 'test' ? false : data.SCHEDULER_ENABLED,
+  };
 }
 
 export const env = loadEnv();
